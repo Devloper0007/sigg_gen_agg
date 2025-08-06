@@ -1,0 +1,14 @@
+[package]
+name = "sigg_gen"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+secp256k1  = { version = "0.27", features = ["rand", "recovery"] }
+num-bigint = { version = "0.4",  features = ["rand"] }
+num-traits = "0.2"
+rand       = "0.8"
+hex        = "0.4"
+anyhow     = "1.0"
+clap       = { version = "4.1", features = ["derive"] }
+tiny-keccak = { version = "2.0.2", default-features = false, features = ["keccak"] }
