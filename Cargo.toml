@@ -4,11 +4,21 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-secp256k1  = { version = "0.27", features = ["rand", "recovery"] }
-num-bigint = { version = "0.4",  features = ["rand"] }
-num-traits = "0.2"
-rand       = "0.8"
-hex        = "0.4"
-anyhow     = "1.0"
-clap       = { version = "4.1", features = ["derive"] }
-tiny-keccak = { version = "2.0.2", default-features = false, features = ["keccak"] }
+# secp256k1  = { version = "0.28", features = ["rand", "recovery"] }
+# num-bigint = { version = "0.4",  features = ["rand"] }
+# num-traits = "0.2"
+# rand       = "0.8"
+# hex        = "0.4"
+# anyhow     = "1.0"
+# clap       = { version = "4.1", features = ["derive"] }
+# tiny-keccak = { version = "2.0.2", default-features = false, features = ["keccak"] }
+# rlp = "0.6.1"
+# ethereum-types = "0.15.1"
+# sha3 = "0.10"
+# bitcoin = "0.32"
+# miniscript = "12"
+# musig2 = "0.2"   # pure-Rust MuSig2 over secp256k1
+anyhow = "1"
+hex = "0.4"
+bitcoin = "0.32"
+rand = "0.8"
