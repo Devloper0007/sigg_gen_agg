@@ -1,12 +1,14 @@
+use std::time::{Duration, Instant};
+
 use anyhow::{Result, anyhow};
 use hex::{decode as hex_decode, encode as hex_encode};
 use num_bigint::{BigInt, BigUint, RandBigInt, ToBigInt};
 use num_traits::{One, Zero};
 use rand::thread_rng;
+use reqwest::{self, Client};
+use serde::Deserialize;
 
-use base64::{Engine as _, engine::general_purpose};
 use bech32::{FromBase32, ToBase32, Variant, u5};
-use bs58;
 use ripemd::Ripemd160;
 use secp256k1::{
     Message, PublicKey, Secp256k1, SecretKey,
@@ -20,38 +22,6 @@ const CURVE_ORDER: [u8; 32] = [
     0xBA, 0xAE, 0xDC, 0xE6, 0xAF, 0x48, 0xA0, 0x3B, 0xBF, 0xD2, 0x5E, 0x8C, 0xD0, 0x36, 0x41, 0x41,
 ];
 
-/// Bitcoin "signmessage" hash: sha256d("\x18Bitcoin Signed Message:\n" + varint(len) + msg)
-fn btc_message_hash(message: &[u8]) -> [u8; 32] {
-    fn varint(v: u64) -> Vec<u8> {
-        if v < 253 {
-            vec![v as u8]
-        } else if v <= 0xFFFF {
-            vec![253u8, (v & 0xff) as u8, ((v >> 8) & 0xff) as u8]
-        } else if v <= 0xFFFF_FFFF {
-            let mut out = vec![254u8, 0, 0, 0, 0];
-            for i in 0..4 {
-                out[1 + i] = ((v >> (8 * i)) & 0xff) as u8;
-            }
-            out
-        } else {
-            let mut out = vec![255u8, 0, 0, 0, 0, 0, 0, 0, 0];
-            for i in 0..8 {
-                out[1 + i] = ((v >> (8 * i)) & 0xff) as u8;
-            }
-            out
-        }
-    }
-    let mut data = Vec::with_capacity(24 + message.len());
-    data.extend_from_slice(b"\x18Bitcoin Signed Message:\n");
-    data.extend_from_slice(&varint(message.len() as u64));
-    data.extend_from_slice(message);
-    let first = Sha256::digest(&data);
-    let second = Sha256::digest(&first);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&second);
-    out
-}
-
 /// HASH160 = RIPEMD160(SHA256(data))
 fn hash160(data: &[u8]) -> [u8; 20] {
     let sha = Sha256::digest(data);
@@ -59,24 +29,6 @@ fn hash160(data: &[u8]) -> [u8; 20] {
     let mut out = [0u8; 20];
     out.copy_from_slice(&rip);
     out
-}
-
-fn p2wpkh_from_pubkey(pubkey_compressed: &[u8], mainnet: bool) -> anyhow::Result<String> {
-    let prog = hash160(pubkey_compressed); // 20-byte witness program
-    let hrp = if mainnet { "bc" } else { "tb" };
-    encode_segwit(hrp, 0, &prog) // v=0 -> Bech32 (not Bech32m)
-}
-
-/// Base58Check encode with single-version byte
-fn base58check(prefix: u8, payload: &[u8]) -> String {
-    let mut data = Vec::with_capacity(1 + payload.len());
-    data.push(prefix);
-    data.extend_from_slice(payload);
-    let c1 = Sha256::digest(&data);
-    let c2 = Sha256::digest(&c1);
-    let mut with_chk = data;
-    with_chk.extend_from_slice(&c2[0..4]);
-    bs58::encode(with_chk).into_string()
 }
 
 /// Bech32/Bech32m segwit encoder
@@ -98,148 +50,53 @@ fn encode_segwit(hrp: &str, version: u8, program: &[u8]) -> Result<String> {
     Ok(bech32::encode(hrp, data, variant)?)
 }
 
-/// BIP340/341 tagged hash
-fn tagged_hash(tag: &str, msg: &[u8]) -> [u8; 32] {
-    let tag_hash = Sha256::digest(tag.as_bytes());
-    let mut hasher = Sha256::new();
-    hasher.update(&tag_hash);
-    hasher.update(&tag_hash);
-    hasher.update(msg);
-    let out = hasher.finalize();
-    let mut r = [0u8; 32];
-    r.copy_from_slice(&out);
-    r
+fn p2wpkh_from_pubkey(pubkey_compressed: &[u8], mainnet: bool) -> anyhow::Result<String> {
+    let prog = hash160(pubkey_compressed); // 20-byte witness program
+    let hrp = if mainnet { "bc" } else { "tb" };
+    encode_segwit(hrp, 0, &prog) // v=0 -> Bech32 (not Bech32m)
 }
 
-/// P2SH-P2WPKH (3...) from compressed pubkey
-fn p2sh_p2wpkh_from_pubkey(pubkey_compressed: &[u8], mainnet: bool) -> String {
-    // redeemScript = 0x00 0x14 <HASH160(pubkey)>
-    let h160 = hash160(pubkey_compressed);
-    let mut redeem = Vec::with_capacity(22);
-    redeem.push(0x00);
-    redeem.push(0x14);
-    redeem.extend_from_slice(&h160);
-    let script_hash = hash160(&redeem);
-    let prefix = if mainnet { 0x05 } else { 0xC4 };
-    base58check(prefix, &script_hash)
+fn script_pubkey_p2pkh_legacy(h160: &[u8;20]) -> Vec<u8> {
+    let mut s = Vec::with_capacity(25);
+    s.extend_from_slice(&[0x76, 0xa9, 0x14]); // OP_DUP OP_HASH160 PUSH20
+    s.extend_from_slice(h160);
+    s.extend_from_slice(&[0x88, 0xac]);       // OP_EQUALVERIFY OP_CHECKSIG
+    s
 }
 
-// /// P2TR (bech32m) single-key: Q = P_even + H_TapTweak(xonly(P)) * G
-// fn p2tr_from_pubkey(secp: &Secp256k1<secp256k1::All>, pubkey: &PublicKey, mainnet: bool) -> Result<String> {
-//     let mut p_even = *pubkey;
-//     // Ensure even-Y internal key per BIP340
-//     if pubkey.serialize()[0] == 0x03 {
-//         // Negate to make y even (x stays same)
-//         p_even.negate_assign(secp);
-//     }
-//     let xonly = &p_even.serialize()[1..33]; // x-only of even-Y P
-//     let tweak = tagged_hash("TapTweak", xonly);
-//     let tweak_sk = SecretKey::from_slice(&tweak).map_err(|_| anyhow!("taproot tweak out of range"))?;
-//     let tweak_pk = PublicKey::from_secret_key(secp, &tweak_sk);
-//     let q = PublicKey::combine(&[p_even, tweak_pk]).map_err(|_| anyhow!("pubkey combine failed"))?;
-//     let program = &q.serialize()[1..33]; // x-only
-//     let hrp = if mainnet { "bc" } else { "tb" };
-//     encode_segwit(hrp, 1, program)
-// }
+fn b58check(addr: &str) -> Result<(u8, Vec<u8>)> {
+    let raw = bs58::decode(addr).into_vec()?;
+    if raw.len() < 5 { return Err(anyhow!("base58 too short")); }
+    let (data, chk) = raw.split_at(raw.len()-4);
+    let calc = dsha256(data);
+    if &chk[..] != &calc[..4] { return Err(anyhow!("bad base58 checksum")); }
+    if data.len() != 21 { return Err(anyhow!("unexpected base58 payload len {}", data.len())); }
+    Ok((data[0], data[1..].to_vec()))
+}
 
-/// Normalize s -> low-s; flip recid if we flip s
-fn normalize_low_s(sig: &RecoverableSignature) -> (RecoverableSignature, RecoveryId) {
-    let (rid, compact) = sig.serialize_compact();
-    const N_BYTES: [u8; 32] = CURVE_ORDER;
-    let n = BigUint::from_bytes_be(&N_BYTES);
-    let half = &n >> 1;
-    let s = BigUint::from_bytes_be(&compact[32..64]);
-    if s > half {
-        let s_fix = (&n - s).to_bytes_be();
-        let mut c = [0u8; 64];
-        c[..32].copy_from_slice(&compact[..32]);
-        let mut s_pad = [0u8; 32];
-        let off = 32 - s_fix.len();
-        s_pad[off..].copy_from_slice(&s_fix);
-        c[32..].copy_from_slice(&s_pad);
-        let rid_fix = RecoveryId::from_i32(rid.to_i32() ^ 1).unwrap();
-        (
-            RecoverableSignature::from_compact(&c, rid_fix).unwrap(),
-            rid_fix,
-        )
-    } else {
-        (*sig, rid)
+fn parse_base58_p2pkh(addr: &str, mainnet: bool) -> Result<[u8;20]> {
+    let (ver, payload) = b58check(addr)?;
+    let expect = if mainnet { 0x00 } else { 0x6f };
+    if ver != expect { return Err(anyhow!(format!("wrong p2pkh version: {:#x}", ver))); }
+    if payload.len() != 20 { return Err(anyhow!("p2pkh payload must be 20 bytes")); }
+    let mut out = [0u8;20]; out.copy_from_slice(&payload); Ok(out)
+}
+
+fn spk_from_address(addr: &str, mainnet: bool) -> Result<Vec<u8>> {
+    // Bech32 v0 P2WPKH (tb1... / bc1...)
+    let bech_hrp = if mainnet { "bc1" } else { "tb1" };
+    if addr.to_lowercase().starts_with(bech_hrp) {
+        let prog20 = parse_bech32_p2wpkh(addr, mainnet)?;
+        return Ok(script_pubkey_p2wpkh(&prog20));
     }
+    // Base58 P2PKH (testnet m/n..., mainnet 1...)
+    if (!mainnet && (addr.starts_with('m') || addr.starts_with('n')))
+        || (mainnet && addr.starts_with('1')) {
+        let h160 = parse_base58_p2pkh(addr, mainnet)?;
+        return Ok(script_pubkey_p2pkh_legacy(&h160));
+    }
+    Err(anyhow!("unsupported address format for this demo"))
 }
-
-/// Generate partial recoverable-ECDSA signatures via toy Shamir on sk
-// fn generate_partial_signatures(
-//     secret_hex: &str,
-//     message_digest_hex: &str,
-//     threshold: usize,
-//     shares: usize,
-// ) -> Result<Vec<(u32, Vec<u8>)>> {
-//     if shares <= threshold {
-//         return Err(anyhow!("shares ({}) must exceed threshold ({})", shares, threshold));
-//     }
-//     let sk = hex_decode(secret_hex)?;
-//     let msg = hex_decode(message_digest_hex)?;
-//     if sk.len() != 32 || msg.len() != 32 {
-//         return Err(anyhow!("secret and message must be 32-byte hex"));
-//     }
-
-//     let n = BigUint::from_bytes_be(&CURVE_ORDER);
-//     let mut rng = thread_rng();
-
-//     // f(x) = sk + a1*x + ... + at*x^t  (degree = threshold)
-//     let mut coeffs = Vec::with_capacity(threshold + 1);
-//     coeffs.push(BigUint::from_bytes_be(&sk));
-//     for _ in 0..threshold {
-//         coeffs.push(rng.gen_biguint_below(&n));
-//     }
-
-//     // Nonce k (single; demo only)
-//     let k = rng.gen_biguint_below(&(&n - BigUint::one())) + BigUint::one();
-//     let mut k_be = k.to_bytes_be();
-//     if k_be.len() < 32 {
-//         let mut pad = vec![0u8; 32 - k_be.len()];
-//         pad.extend_from_slice(&k_be);
-//         k_be = pad;
-//     }
-
-//     let secp = Secp256k1::new();
-//     let ksk = SecretKey::from_slice(&k_be)?;
-//     let rpk = PublicKey::from_secret_key(&secp, &ksk).serialize(); // compressed
-//     let rx = BigUint::from_bytes_be(&rpk[1..33]) % &n;
-//     let recid = match rpk[0] {
-//         0x02 => RecoveryId::from_i32(0)?,
-//         0x03 => RecoveryId::from_i32(1)?,
-//         b    => return Err(anyhow!("invalid R prefix {:#x}", b)),
-//     };
-//     let k_inv = k.modpow(&(&n - BigUint::from(2u8)), &n);
-//     let h = BigUint::from_bytes_be(&msg);
-
-//     let mut out = Vec::with_capacity(shares);
-//     for i in 1..=shares {
-//         // share_i = f(i)
-//         let xi = BigUint::from(i as u32);
-//         let mut pow = BigUint::one();
-//         let mut share = BigUint::zero();
-//         for c in &coeffs {
-//             share = (&share + c * &pow) % &n;
-//             pow = (&pow * &xi) % &n;
-//         }
-//         // s_i = k^{-1} (h + r * share_i)  mod n
-//         let si = (&k_inv * (&h + (&rx * &share) % &n)) % &n;
-
-//         // Build fake recoverable (r||s_i||v) for transport
-//         let mut sb = si.to_bytes_be();
-//         if sb.len() < 32 { let mut p=vec![0u8;32-sb.len()]; p.extend_from_slice(&sb); sb=p; }
-//         let mut rb = rx.to_bytes_be();
-//         if rb.len() < 32 { let mut p=vec![0u8;32-rb.len()]; p.extend_from_slice(&rb); rb=p; }
-//         let mut sig = Vec::with_capacity(65);
-//         sig.extend_from_slice(&rb);
-//         sig.extend_from_slice(&sb);
-//         sig.push(recid.to_i32() as u8);
-//         out.push((i as u32, sig));
-//     }
-//     Ok(out)
-// }
 
 /// Generate partial recoverable-ECDSA signatures via toy Shamir on sk
 fn generate_partial_signatures(
@@ -325,25 +182,73 @@ fn generate_partial_signatures(
         sig.extend_from_slice(&sb);
         sig.push(v_byte);
 
-        // ---- RAW BYTE LOGS ----
-        println!("share {:>2}: r bytes ({}): {:?}", i, rb.len(), &rb);
-        println!("share {:>2}: s bytes ({}): {:?}", i, sb.len(), &sb);
-        println!("share {:>2}: v byte:       {}", i, v_byte);
-        println!("share {:>2}: sig bytes ({}): {:?}", i, sig.len(), &sig);
-        // -----------------------
-
         out.push((i as u32, sig));
     }
     Ok(out)
 }
 
-fn le4(v: u32) -> [u8; 4] {
-    v.to_le_bytes()
-}
-fn le8(v: u64) -> [u8; 8] {
-    v.to_le_bytes()
+fn le4(v: u32) -> [u8; 4] { v.to_le_bytes() }
+fn le8(v: u64) -> [u8; 8] { v.to_le_bytes() }
+
+#[derive(Debug, Deserialize, Clone)]
+struct Utxo {
+    txid: String,
+    vout: u32,
+    status: UtxoStatus,
+    value: u64,
 }
 
+#[derive(Debug, Deserialize, Clone)]
+struct UtxoStatus {
+    confirmed: bool,
+}
+
+/// Fetch UTXOs for a given address from a Bitcoin API
+async fn fetch_utxos(address: &str, mainnet: bool) -> Result<Vec<Utxo>> {
+    let base_url = if mainnet {
+        "https://blockstream.info/api"
+    } else {
+        "https://blockstream.info/testnet/api"
+    };
+    let url = format!("{}/address/{}/utxo", base_url, address);
+    println!("Fetching UTXOs from: {}", url);
+
+    let client = reqwest::Client::new();
+
+    let start = Instant::now();
+    let response = client
+        .get(&url)
+        .header("User-Agent", "sigg_gen_agg/0.1.0")
+        .send()
+        .await?;
+
+    let ttfb = start.elapsed();
+    println!("UTXO request TTFB: {} ms", ttfb.as_millis());
+
+    if !response.status().is_success() {
+        println!(
+            "UTXO request failed. status={} total={} ms",
+            response.status(),
+            start.elapsed().as_millis()
+        );
+        return Err(anyhow!("Failed to fetch UTXOs: {}", response.status()));
+    }
+
+    // reading & deserializing the body
+    let utxos: Vec<Utxo> = response.json().await?;
+    let total = start.elapsed();
+    let body_ms = total.saturating_sub(ttfb).as_millis();
+
+    println!(
+        "UTXO timings — TTFB: {} ms | Body+JSON: {} ms | TOTAL: {} ms",
+        ttfb.as_millis(),
+        body_ms,
+        total.as_millis()
+    );
+
+    println!("Found {} UTXOs for address {}", utxos.len(), address);
+    Ok(utxos)
+}
 struct Aggregator {
     threshold: usize,
 }
@@ -450,7 +355,7 @@ impl Aggregator {
     }
 }
 
-// Build a P2WPKH scriptPubKey from a bech32 address (recipient)
+// -------- Address & script helpers --------
 fn spk_from_bech32_p2wpkh(addr: &str, mainnet: bool) -> Result<Vec<u8>> {
     let prog20 = parse_bech32_p2wpkh(addr, mainnet)?;
     Ok(script_pubkey_p2wpkh(&prog20))
@@ -524,64 +429,6 @@ fn script_code_p2wpkh_from_pubkey(pubkey33: &[u8]) -> Vec<u8> {
     sc
 }
 
-// BIP143 digest for a single P2WPKH input (SIGHASH_ALL)
-#[allow(clippy::too_many_arguments)]
-fn bip143_sighash_all_p2wpkh(
-    version: i32,
-    locktime: u32,
-    prev_txid_le: &[u8; 32],
-    vout: u32,
-    prev_value: u64,
-    pubkey33: &[u8],
-    outputs: &[(u64, Vec<u8>)], // (value, scriptPubKey)
-    sequence: u32,
-) -> [u8; 32] {
-    // hashPrevouts
-    let mut hpv = Vec::with_capacity(36);
-    hpv.extend_from_slice(prev_txid_le);
-    hpv.extend_from_slice(&le4(vout));
-    let hash_prevouts = dsha256(&hpv);
-
-    // hashSequence
-    let hash_sequence = dsha256(&le4(sequence));
-
-    // hashOutputs
-    let mut hout = Vec::new();
-    for (val, spk) in outputs {
-        hout.extend_from_slice(&le8(*val));
-        hout.extend_from_slice(&varint(spk.len() as u64));
-        hout.extend_from_slice(spk);
-    }
-    let hash_outputs = dsha256(&hout);
-
-    // scriptCode for P2WPKH from pubkey
-    let script_code = script_code_p2wpkh_from_pubkey(pubkey33);
-
-    // preimage
-    let mut pre = Vec::new();
-    pre.extend_from_slice(&version.to_le_bytes());
-    pre.extend_from_slice(&hash_prevouts);
-    pre.extend_from_slice(&hash_sequence);
-    pre.extend_from_slice(prev_txid_le);
-    pre.extend_from_slice(&le4(vout));
-    pre.extend_from_slice(&script_code);
-    pre.extend_from_slice(&le8(prev_value));
-    pre.extend_from_slice(&le4(sequence));
-    fn dsha256(data: &[u8]) -> [u8; 32] {
-        let h1 = Sha256::digest(data);
-        let h2 = Sha256::digest(&h1);
-        let mut out = [0u8; 32];
-        out.copy_from_slice(&h2);
-        out
-    }
-
-    pre.extend_from_slice(&hash_outputs);
-    pre.extend_from_slice(&locktime.to_le_bytes());
-    pre.extend_from_slice(&1u32.to_le_bytes()); // SIGHASH_ALL
-
-    dsha256(&pre)
-}
-
 fn dsha256(data: &[u8]) -> [u8; 32] {
     let h1 = Sha256::digest(data);
     let h2 = Sha256::digest(&h1);
@@ -590,26 +437,24 @@ fn dsha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
-// Serialize legacy (no segwit marker+flag and no witness) for txid
-fn serialize_tx_legacy_one_in(
-    version:i32,
-    locktime:u32,
-    prev_txid_le:&[u8;32],
-    vout:u32,
-    sequence:u32,
+// -------- Multi-input tx serialization --------
+fn serialize_tx_legacy_multi_in(
+    version: i32,
+    locktime: u32,
+    inputs: &[( [u8;32], u32, u32 )], // (prev_txid_le, vout, sequence)
     outputs:&[(u64, Vec<u8>)],
-)->Vec<u8>{
-    let mut tx=Vec::new();
+) -> Vec<u8> {
+    let mut tx = Vec::new();
     tx.extend_from_slice(&version.to_le_bytes());
 
-    // inputs
-    tx.extend_from_slice(&varint(1));
-    tx.extend_from_slice(prev_txid_le);
-    tx.extend_from_slice(&le4(vout));
-    tx.extend_from_slice(&varint(0)); // empty scriptSig
-    tx.extend_from_slice(&le4(sequence));
+    tx.extend_from_slice(&varint(inputs.len() as u64));
+    for (txid_le, vout, sequence) in inputs {
+        tx.extend_from_slice(txid_le);
+        tx.extend_from_slice(&le4(*vout));
+        tx.extend_from_slice(&varint(0)); // empty scriptSig (P2WPKH)
+        tx.extend_from_slice(&le4(*sequence));
+    }
 
-    // outputs
     tx.extend_from_slice(&varint(outputs.len() as u64));
     for (val, spk) in outputs {
         tx.extend_from_slice(&le8(*val));
@@ -617,34 +462,32 @@ fn serialize_tx_legacy_one_in(
         tx.extend_from_slice(spk);
     }
 
-    // locktime
     tx.extend_from_slice(&locktime.to_le_bytes());
     tx
 }
 
-// Serialize tx (segwit): version | 00 01 | vin | vout | witness | locktime
-fn serialize_tx_segwit_one_in(
-    version:i32,
-    locktime:u32,
-    prev_txid_le:&[u8;32],
-    vout:u32,
-    sequence:u32,
+// segwit serialization with per-input witness [sig+hashtype, pubkey33]
+fn serialize_tx_segwit_multi_in(
+    version: i32,
+    locktime: u32,
+    inputs: &[( [u8;32], u32, u32 )], // (prev_txid_le, vout, sequence)
     outputs:&[(u64, Vec<u8>)],
-    witness_sig:&[u8], // DER + sighash byte
-    pubkey33:&[u8],
-)->Vec<u8>{
-    let mut tx=Vec::new();
+    witnesses:&[(Vec<u8>, Vec<u8>)], // one per input: (sig+hashtype, pubkey33)
+) -> Vec<u8> {
+    assert_eq!(inputs.len(), witnesses.len(), "witness count must match inputs");
+
+    let mut tx = Vec::new();
     tx.extend_from_slice(&version.to_le_bytes());
-    tx.push(0x00); tx.push(0x01); // marker+flag
+    tx.push(0x00); tx.push(0x01); // segwit marker+flag
 
-    // inputs
-    tx.extend_from_slice(&varint(1));
-    tx.extend_from_slice(prev_txid_le);
-    tx.extend_from_slice(&le4(vout));
-    tx.extend_from_slice(&varint(0)); // scriptSig length 0 (P2WPKH)
-    tx.extend_from_slice(&le4(sequence));
+    tx.extend_from_slice(&varint(inputs.len() as u64));
+    for (txid_le, vout, sequence) in inputs {
+        tx.extend_from_slice(txid_le);
+        tx.extend_from_slice(&le4(*vout));
+        tx.extend_from_slice(&varint(0)); // scriptSig len (P2WPKH)
+        tx.extend_from_slice(&le4(*sequence));
+    }
 
-    // outputs
     tx.extend_from_slice(&varint(outputs.len() as u64));
     for (val, spk) in outputs {
         tx.extend_from_slice(&le8(*val));
@@ -652,19 +495,18 @@ fn serialize_tx_segwit_one_in(
         tx.extend_from_slice(spk);
     }
 
-    // witness for input 0: stack items: <sig+hashtype> <pubkey33>
-    tx.extend_from_slice(&varint(2)); // two items
-    tx.extend_from_slice(&varint(witness_sig.len() as u64));
-    tx.extend_from_slice(witness_sig);
-    tx.extend_from_slice(&varint(pubkey33.len() as u64));
-    tx.extend_from_slice(pubkey33);
+    // witness stacks
+    for (sig_hashtype, pubkey33) in witnesses {
+        tx.extend_from_slice(&varint(2)); // 2 stack items
+        tx.extend_from_slice(&varint(sig_hashtype.len() as u64));
+        tx.extend_from_slice(sig_hashtype);
+        tx.extend_from_slice(&varint(pubkey33.len() as u64));
+        tx.extend_from_slice(pubkey33);
+    }
 
-    // locktime
     tx.extend_from_slice(&locktime.to_le_bytes());
     tx
 }
-
-
 
 fn der_encode_rs(r32: &[u8; 32], s32: &[u8; 32]) -> Vec<u8> {
     fn enc_int(mut v: Vec<u8>) -> Vec<u8> {
@@ -681,8 +523,8 @@ fn der_encode_rs(r32: &[u8; 32], s32: &[u8; 32]) -> Vec<u8> {
         }
         v
     }
-    let mut r = enc_int(r32.to_vec());
-    let mut s = enc_int(s32.to_vec());
+    let r = enc_int(r32.to_vec());
+    let s = enc_int(s32.to_vec());
     let mut out = Vec::with_capacity(6 + r.len() + s.len());
     out.push(0x30); // SEQUENCE
     out.push((4 + r.len() + s.len()) as u8);
@@ -695,169 +537,329 @@ fn der_encode_rs(r32: &[u8; 32], s32: &[u8; 32]) -> Vec<u8> {
     out
 }
 
-fn main() -> Result<()> {
+// /// Broadcast transaction to Bitcoin network
+async fn broadcast_transaction(raw_tx_hex: &str, mainnet: bool) -> Result<()> {
+    let base_url = if mainnet {
+        "https://blockstream.info/api"
+    } else {
+        "https://blockstream.info/testnet/api"
+    };
+    let url = format!("{}/tx", base_url);
+    println!("Broadcasting transaction to: {}", url);
+
+    let client = reqwest::Client::new();
+    let response = client.post(&url)
+        .header("Content-Type", "text/plain")
+        .header("User-Agent", "sigg_gen_agg/0.1.0")
+        .body(raw_tx_hex.to_string())
+        .send()
+        .await?;
+
+    if response.status().is_success() {
+        let txid = response.text().await?;
+        println!("✅ Transaction broadcasted successfully!");
+        println!("TXID: {}", txid);
+    } else {
+        let error_text = response.text().await?;
+        println!("❌ Failed to broadcast transaction: {}", error_text);
+        return Err(anyhow!("Broadcast failed: {}", error_text));
+    }
+    Ok(())
+}
+
+/// Broadcast transaction via your local endpoint
+// async fn broadcast_transaction(raw_tx_hex: &str, _mainnet: bool) -> Result<()> {
+//     // Switched from Blockstream to your local broadcaster.
+//     let url = "http://172.16.15.63:7322/api/v1/tx/broadcast";
+//     println!("Broadcasting transaction to: {}", url);
+
+//     let client = Client::builder()
+//         .timeout(Duration::from_secs(20))
+//         .build()?;
+
+//     let response = client
+//         .post(url)
+//         .header("Content-Type", "text/plain")
+//         .header("User-Agent", "sigg_gen_agg/0.1.0")
+//         .body(raw_tx_hex.to_string())
+//         .send()
+//         .await?;
+
+//     let status = response.status();
+//     let body = response.text().await?;
+
+//     if status.is_success() {
+//         let txid = body.trim();
+//         println!("✅ Transaction broadcasted successfully!");
+//         println!("TXID: {}", txid);
+//         Ok(())
+//     } else {
+//         println!("❌ Failed to broadcast transaction: {}", body);
+//         Err(anyhow!("Broadcast failed: {} ({})", body, status))
+//     }
+// }
+
+
+// -------- Fee model & coin selection --------
+fn estimate_vbytes_p2wpkh(n_in: usize, n_out: usize) -> usize {
+    // Approximation sufficient for selection:
+    // ~10 (overhead) + 68*vIn + 31*vOut
+    10 + 68 * n_in + 31 * n_out
+}
+
+fn dust_limit_p2wpkh() -> u64 {
+    // Keeping 546 for simplicity/consistency.
+    546
+}
+
+fn select_coins_p2wpkh(
+    utxos: &[Utxo],
+    send_value: u64,
+    fee_rate_sat_vb: u64, // sat/vB
+) -> Result<(Vec<Utxo>, u64, bool /* change output */)> {
+    let mut candidates: Vec<Utxo> = utxos
+        .iter()
+        .cloned()
+        .filter(|u| u.status.confirmed)
+        .collect();
+    // Smallest-first helps minimize change (swap to largest-first if preferred).
+    candidates.sort_by_key(|u| u.value);
+
+    let dust = dust_limit_p2wpkh();
+
+    let mut picked = Vec::<Utxo>::new();
+    let mut total: u64 = 0;
+
+    for u in candidates {
+        picked.push(u.clone());
+        total = total.saturating_add(u.value);
+
+        // Assume change first (2 outputs)
+        let mut n_out = 2usize;
+        let n_in = picked.len();
+        let mut vbytes = estimate_vbytes_p2wpkh(n_in, n_out) as u64;
+        let mut fee = vbytes * fee_rate_sat_vb;
+        let mut change = total.saturating_sub(send_value).saturating_sub(fee);
+
+        let have_change: bool;
+        if change < dust {
+            // Fold tiny change into fee (1 output)
+            n_out = 1;
+            vbytes = estimate_vbytes_p2wpkh(n_in, n_out) as u64;
+            fee = vbytes * fee_rate_sat_vb;
+            change = total.saturating_sub(send_value).saturating_sub(fee);
+            have_change = false;
+        } else {
+            have_change = true;
+        }
+
+        if total >= send_value + fee {
+            return Ok((picked, change.max(0), have_change));
+        }
+    }
+
+    Err(anyhow!(
+        "Insufficient funds after fee-aware selection (need {} + fee)",
+        send_value
+    ))
+}
+
+// -------- BIP143 SIGHASH_ALL (multi-input; per-input digest) --------
+struct InRef<'a> {
+    prev_txid_le: [u8; 32],
+    vout: u32,
+    prev_value: u64,
+    pubkey33: &'a [u8],
+    sequence: u32,
+}
+
+fn bip143_sighash_all_p2wpkh_multi_for_input(
+    version: i32,
+    locktime: u32,
+    inputs: &[InRef],
+    outputs: &[(u64, Vec<u8>)],
+    input_index: usize,
+) -> [u8; 32] {
+    fn dsha256_local(data: &[u8]) -> [u8; 32] {
+        let h1 = Sha256::digest(data);
+        let h2 = Sha256::digest(&h1);
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&h2);
+        out
+    }
+
+    // hashPrevouts
+    let mut hpv = Vec::with_capacity(36 * inputs.len());
+    for inp in inputs {
+        hpv.extend_from_slice(&inp.prev_txid_le);
+        hpv.extend_from_slice(&le4(inp.vout));
+    }
+    let hash_prevouts = dsha256_local(&hpv);
+
+    // hashSequence
+    let mut hseq = Vec::with_capacity(4 * inputs.len());
+    for inp in inputs {
+        hseq.extend_from_slice(&le4(inp.sequence));
+    }
+    let hash_sequence = dsha256_local(&hseq);
+
+    // hashOutputs
+    let mut hout = Vec::new();
+    for (val, spk) in outputs {
+        hout.extend_from_slice(&le8(*val));
+        hout.extend_from_slice(&varint(spk.len() as u64));
+        hout.extend_from_slice(spk);
+    }
+    let hash_outputs = dsha256_local(&hout);
+
+    // scriptCode for this input
+    let sc = script_code_p2wpkh_from_pubkey(inputs[input_index].pubkey33);
+
+    // preimage
+    let mut pre = Vec::new();
+    pre.extend_from_slice(&version.to_le_bytes());
+    pre.extend_from_slice(&hash_prevouts);
+    pre.extend_from_slice(&hash_sequence);
+    pre.extend_from_slice(&inputs[input_index].prev_txid_le);
+    pre.extend_from_slice(&le4(inputs[input_index].vout));
+    pre.extend_from_slice(&sc);
+    pre.extend_from_slice(&le8(inputs[input_index].prev_value));
+    pre.extend_from_slice(&le4(inputs[input_index].sequence));
+    pre.extend_from_slice(&hash_outputs);
+    pre.extend_from_slice(&locktime.to_le_bytes());
+    pre.extend_from_slice(&1u32.to_le_bytes()); // SIGHASH_ALL
+
+    dsha256_local(&pre)
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
     // ===== Params =====
     let mainnet = false; // false for testnet
     let threshold = 2;
     let shares = 5;
     let secret_hex = "8fe541ac13a36df0ab3c4056d87eada097fa2ab5e97c66a95166bc920ba94e09";
-    // let message = "hello";
+    let a = 7 ;
+    let b =7;
+    let s = a + b;
+    // Targets
+    let amount_to_send: u64 = 600; // sats (0.7 BTC example)
+    let fee_rate_sat_vb: u64 = 3;        // e.g., 20 sat/vB; adjust to mempool
 
-    // UTXO you own (from your testnet address derived from this key)
-    let prev_txid_hex = "04fa66ae927cd7687fb2d08a26cec41495fb6562830f7d01f85f57e9f4d3403a"; // example
-    let vout: u32 = 0; // set actual
-    let prev_value: u64 = 2000; // sats (set actual UTXO value)
-    let fee: u64 = 200; // sats
-    let amount_to_send: u64 = 1000; // sats
-    let recipient_addr = "tb1q6tamfjpxqxlq69v3ddw73fczvety79xzw56lvz"; // P2WPKH destination
-
-    if amount_to_send + fee > prev_value {
-        return Err(anyhow!("insufficient funds"));
-    }
-    let change = prev_value - amount_to_send - fee;
-
-    // Derive sender pubkey (only to make the scriptCode + change output). We DO NOT use sk to sign.
+    // Derive sender pubkey and address from private key
     let secp = Secp256k1::new();
     let sk = SecretKey::from_slice(&hex_decode(secret_hex)?)?;
     let pubkey = PublicKey::from_secret_key(&secp, &sk);
     let pubkey33 = pubkey.serialize();
 
-    // Build outputs
-    let recipient_spk = spk_from_bech32_p2wpkh(recipient_addr, mainnet)?;
-    // change back to our P2WPKH
+    // Derive P2WPKH address from pubkey
+    let sender_address = p2wpkh_from_pubkey(&pubkey33, mainnet)?;
+    println!("Sender P2WPKH address: {}", sender_address);
+
+    // Fetch UTXOs for the sender address
+    let utxos = fetch_utxos(&sender_address, mainnet).await?;
+
+    // Show all available UTXOs
+    println!("\nAvailable UTXOs:");
+    for (i, utxo) in utxos.iter().enumerate() {
+        if utxo.status.confirmed {
+            println!("  {}: txid={}, vout={}, value={} sats", i, utxo.txid, utxo.vout, utxo.value);
+        }
+    }
+
+    // ---- Fee-aware multi-input selection ----
+    let (selected, change, have_change) = select_coins_p2wpkh(&utxos, amount_to_send, fee_rate_sat_vb)?;
+    println!("\nSelected {} UTXOs (fee-aware).", selected.len());
+    for (i, u) in selected.iter().enumerate() {
+        println!("  {}: txid={}, vout={}, value={} sats", i, u.txid, u.vout, u.value);
+    }
+
+    // Build outputs: recipient + optional change back to our P2WPKH
+    let recipient_addr = "mvDG5Ywb1Z4B6pFsxLK4WpboMBqUpNFQnD";
+    let recipient_spk = spk_from_address(recipient_addr, mainnet)?;
     let sender_prog20 = hash160(&pubkey33);
     let change_spk = script_pubkey_p2wpkh(&sender_prog20);
+
     let mut outputs: Vec<(u64, Vec<u8>)> = vec![(amount_to_send, recipient_spk)];
-    if change > 0 {
-        outputs.push((change, change_spk));
+    if have_change {
+        if change < dust_limit_p2wpkh() {
+            println!("(Guard) change {} is dust; folding into fee.", change);
+        } else {
+            outputs.push((change, change_spk));
+        }
     }
 
-    // ---- BIP143 SIGHASH digest for input 0 ----
-    let prev_txid_le = hex_rev32(prev_txid_hex)?;
-    let sequence: u32 = 0xFFFF_FFFF;
+    // Common tx fields
     let version: i32 = 2;
     let locktime: u32 = 0;
+    let sequence: u32 = 0xFFFF_FFFF;
 
-    let sighash = bip143_sighash_all_p2wpkh(
-        version,
-        locktime,
-        &prev_txid_le,
-        vout,
-        prev_value,
-        &pubkey33,
-        &outputs,
-        sequence,
-    );
-    let sighash_hex = hex_encode(sighash);
-
-    // 1) Hash message per Bitcoin signmessage
-    // let digest = btc_message_hash(message.as_bytes());
-    // let digest_hex = hex_encode(digest);
-
-    // 2) Generate partial signatures (toy scheme)
-    let partials = generate_partial_signatures(secret_hex, &sighash_hex, threshold, shares)?;
-    println!("Generated partial signatures (r||s_i||v):");
-    for (i, sig) in &partials {
-        println!("  Share {}: 0x{}", i, hex_encode(sig));
+    // Prepare multi-input references/serialization tuples
+    let mut inputs_ref = Vec::<InRef>::new();
+    let mut inputs_ser = Vec::<([u8;32], u32, u32)>::new();
+    for u in &selected {
+        let txid_le = hex_rev32(&u.txid)?;
+        inputs_ref.push(InRef {
+            prev_txid_le: txid_le,
+            vout: u.vout,
+            prev_value: u.value,
+            pubkey33: &pubkey33,
+            sequence,
+        });
+        inputs_ser.push((txid_le, u.vout, sequence));
     }
 
-    // 3) Use first threshold+1 shares to aggregate -> (r,s,v)
-    let used = &partials[..(threshold + 1)];
-    let mut recs = Vec::new();
-    for (_, sig) in used {
-        let recid = RecoveryId::from_i32(sig[64] as i32)?;
-        let rsig = RecoverableSignature::from_compact(&sig[0..64], recid)?;
-        recs.push(rsig);
+    // For EACH input, compute sighash, do toy partial-sign -> aggregate -> DER+hashtype
+    let mut witnesses = Vec::<(Vec<u8>, Vec<u8>)>::new();
+    for idx in 0..selected.len() {
+        let sighash = bip143_sighash_all_p2wpkh_multi_for_input(
+            version, locktime, &inputs_ref, &outputs, idx
+        );
+        let sighash_hex = hex_encode(sighash);
+
+        let partials = generate_partial_signatures(secret_hex, &sighash_hex, threshold, shares)?;
+        let used = &partials[..(threshold + 1)];
+        let mut recs = Vec::new();
+        for (_, sig) in used {
+            let recid = RecoveryId::from_i32(sig[64] as i32)?;
+            let rsig = RecoverableSignature::from_compact(&sig[0..64], recid)?;
+            recs.push(rsig);
+        }
+        let full = Aggregator { threshold }.aggregate(recs)?;
+        let (_rid, comp) = full.serialize_compact();
+
+        // Low-s already enforced in aggregate(); re-encode DER
+        let mut r32 = [0u8; 32];
+        let mut s32 = [0u8; 32];
+        r32.copy_from_slice(&comp[0..32]);
+        s32.copy_from_slice(&comp[32..64]);
+        let mut der = der_encode_rs(&r32, &s32);
+        der.push(0x01); // SIGHASH_ALL
+
+        witnesses.push((der, pubkey33.to_vec()));
     }
 
-    let full = Aggregator { threshold }.aggregate(recs)?;
-    let (rid, comp) = full.serialize_compact();
-    let mut agg = comp.to_vec();
-    agg.push(rid.to_i32() as u8);
-    println!(
-        "Aggregated recoverable sig (hex r||s||v): 0x{}",
-        hex_encode(&agg)
-    );
-
-    // 4) Recover pubkey from signature + derive BTC addresses
-    let secp = Secp256k1::new();
-    let msg = Message::from_slice(&sighash)?;
-    // ensure low-s (policy), though aggregate() already normalized
-    let (sig_norm, rid_norm) = normalize_low_s(&full);
-    let pubkey = secp.recover_ecdsa(&msg, &sig_norm)?;
-    let pubkey_compressed = pubkey.serialize();
-    println!(
-        "Recovered compressed pubkey: 0x{}",
-        hex_encode(&pubkey_compressed)
-    );
-
-    // P2SH-P2WPKH
-    let p2sh_p2wpkh = p2sh_p2wpkh_from_pubkey(&pubkey_compressed, mainnet);
-    println!("P2SH-P2WPKH address: {}", p2sh_p2wpkh);
-
-    let p2wpkh = p2wpkh_from_pubkey(&pubkey_compressed, mainnet)?;
-    println!("P2WPKH (bech32): {}", p2wpkh);
-    // P2TR (Taproot)
-    // let p2tr = p2tr_from_pubkey(&secp, &pubkey, mainnet)?;
-    // println!("P2TR (bech32m) address: {}", p2tr);
-
-    // 5) Also print Core-style base64 signmessage blob (27 + recid + compressed_flag)
-    let (_rid_tmp, compact) = sig_norm.serialize_compact();
-
-    let mut r32 = [0u8; 32];
-    let mut s32 = [0u8; 32];
-    r32.copy_from_slice(&comp[0..32]);
-    s32.copy_from_slice(&comp[32..64]);
-    let mut der = der_encode_rs(&r32, &s32);
-    der.push(0x01); // SIGHASH_ALL
-
-    // ---- Build transaction bytes (segwit) ----
-    let tx_witness = der; // already has sighash byte
-    let tx_bytes = serialize_tx_segwit_one_in(
-        version,
-        locktime,
-        &prev_txid_le,
-        vout,
-        sequence,
-        &outputs,
-        &tx_witness,
-        &pubkey33,
-    );
+    // Serialize final tx
+    let tx_bytes = serialize_tx_segwit_multi_in(version, locktime, &inputs_ser, &outputs, &witnesses);
+    // let raw_hex = "02000000010e493fd70a7921d1f1e3ad451856424a828082b618b805387c6c7be020fe622c010000006a473044022024653eac434488002cc06bbfb7f10fe18991e35f9fe4302dbea6d2353dc0ab1c0220608551a177b052076eb3eada327f642bb2b39994689cff11d324547878cf3e690121028e7eecc542c0fd18e8d4f8f0448ef07cacfacdf94e6b705ffcc2d012516c0b81feffffff028f030000000000001976a914ab4e23bc7ef869747318a2fa2c289f571381f96388ac44a30200000000001976a914ccc38cbb4fa4b68a50c0223f1f9d5c94ffb3f92588ac00000000";
     let raw_hex = hex_encode(&tx_bytes);
-    println!("\nRaw TX (segwit): {}", raw_hex);
 
-    // Compute txid (legacy serialization without witness)
-    let legacy_bytes =
-        serialize_tx_legacy_one_in(version, locktime, &prev_txid_le, vout, sequence, &outputs);
-    let txid_le = dsha256(&legacy_bytes);
+    println!("\nRaw TX (segwit, multi-input): {}", raw_hex);
 
-
-
-    let mut txid_be = txid_le;
+    // txid = dsha256(legac y-serialized)
+    let legacy = serialize_tx_legacy_multi_in(version, locktime, &inputs_ser, &outputs);
+    let mut txid_be = dsha256(&legacy);
     txid_be.reverse();
     println!("TXID: {}", hex_encode(txid_be));
 
+    // wtxid = dsha256(segwit-serialized)
+    let mut wtxid_be = dsha256(&tx_bytes);
+    wtxid_be.reverse();
+    println!("wTXID: {}", hex_encode(wtxid_be));
 
-     // Compute wtxid (double-SHA256 over segwit serialization)
-     let mut w = dsha256(&tx_bytes); w.reverse();
-     println!("wTXID: {}", hex_encode(w));
-
-     
-    let header = 27 + (rid_norm.to_i32() as u8) + 4; // compressed
-    let mut core_style = Vec::with_capacity(65);
-    core_style.push(header);
-    core_style.extend_from_slice(&compact);
-    let core_b64 = general_purpose::STANDARD.encode(&core_style);
-    println!("Bitcoin signmessage (base64): {}", core_b64);
-
-    // Sanity: compare with pubkey from sk
-    let sk = SecretKey::from_slice(&hex_decode(secret_hex)?)?;
-    let pk_from_sk = PublicKey::from_secret_key(&secp, &sk);
-    assert_eq!(
-        pk_from_sk.serialize(),
-        pubkey_compressed,
-        "recovered pubkey != actual"
-    );
-
+    // Broadcast
+    broadcast_transaction(&raw_hex, mainnet).await?;
     Ok(())
 }
+
+
